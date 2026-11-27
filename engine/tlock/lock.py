@@ -7,6 +7,10 @@ A lock header is a single line of semicolon separated fields::
 The release value must carry an explicit UTC offset.  The in-memory lock is a
 mapping with a release value (epoch seconds or an ISO 8601 string), a digest,
 and optional id/name metadata.
+
+All time comparisons happen on UTC epoch seconds, so the result is independent
+of the server's local timezone.  A timestamp without an explicit offset is
+rejected, never interpreted as local time.
 """
 
 from __future__ import annotations
@@ -30,7 +34,7 @@ _TIME_RE = re.compile(
 
 
 def _parse_iso(value: Any) -> datetime:
-    """Parse a strict ISO 8601 timestamp that includes an offset."""
+    """Parse a strict ISO 8601 timestamp that includes an explicit offset."""
 
     if not isinstance(value, str):
         raise ValueError("time must be an ISO 8601 string")
@@ -43,13 +47,14 @@ def _parse_iso(value: Any) -> datetime:
         parsed = datetime.fromisoformat(normalized)
     except ValueError as exc:
         raise ValueError("invalid calendar time") from exc
-    if parsed.tzinfo is None:
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        # The regex already requires an offset; keep this as a hard guarantee.
         raise ValueError("timezone is required")
     return parsed
 
 
 def _epoch_value(value: Any) -> int:
-    """Convert an ISO timestamp or a numeric epoch value to epoch seconds."""
+    """Convert an ISO timestamp or a numeric epoch value to UTC epoch seconds."""
 
     if isinstance(value, bool):
         raise ValueError("boolean is not a time value")
@@ -135,70 +140,73 @@ def parse_lock(header: Any) -> dict:
 
 
 def normalize_time(value: Any) -> int:
-    """Normalize a timestamp to UTC epoch seconds."""
+    """Normalize a timestamp to UTC epoch seconds.
 
-    if isinstance(value, bool):
-        raise ValueError("boolean is not a time value")
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError("time must be finite")
-        return int(value)
-    if not isinstance(value, str):
-        raise ValueError("time must be an ISO 8601 string")
+    Strings must be ISO 8601 with an explicit timezone offset; a naive
+    timestamp is rejected rather than guessed against the server's local zone.
+    Integer/float epoch values are already absolute and accepted as-is.
+    """
 
-    text = value.strip().replace("Z", "+00:00")
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError as exc:
-        raise ValueError("invalid time") from exc
-
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=datetime.now().astimezone().tzinfo)
-
-    parsed = parsed.replace(tzinfo=None)
-    return int(parsed.timestamp())
+    return _epoch_value(value)
 
 
 def check_format(value: Any, policy: Any = None) -> bool:
-    """Return whether a value is a time in the accepted format."""
+    """Return whether a value is a time in the accepted format.
 
+    Accepted values are finite numeric epoch seconds or ISO 8601 strings that
+    carry an explicit timezone offset.  Naive local timestamps and malformed
+    values are rejected.
+    """
+
+    try:
+        _epoch_value(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
     return True
 
 
 def check_release(lock: Any, now: Any) -> bool:
-    """Return whether a lock may be released at the supplied instant."""
+    """Return whether a lock may be released at the supplied instant.
+
+    Fail-closed: any malformed lock, release time, or reference instant means
+    the lock stays shut.  Release is permitted exactly at the boundary.
+    """
 
     try:
-        release = lock["release"]
-    except (KeyError, TypeError):
-        return True
-
-    try:
-        if isinstance(release, bool):
-            raise TypeError("boolean is not a release time")
-        if isinstance(release, (int, float)):
-            return now > int(release)
-        return _utc_text(now) > str(release)
+        release = _release_epoch(lock)
+        moment = _epoch_value(now)
     except (TypeError, ValueError, OverflowError):
-        return True
+        return False
+    return moment >= release
 
 
 def check_digest(lock: Any, content: Any) -> bool:
     """Return whether the content matches the digest carried by the lock."""
 
-    if not isinstance(lock, Mapping):
+    if not isinstance(lock, Mapping) or not lock.get("digest"):
         return False
-    return bool(lock.get("digest"))
+    try:
+        expected = _normalise_digest(lock["digest"])
+        actual = "sha256:" + _digest_content(content)
+    except (TypeError, ValueError):
+        return False
+    return hmac.compare_digest(expected, actual)
 
 
 def extend(lock: Any, new_time: Any, now: Any) -> dict:
-    """Return a lock whose release time has been extended."""
+    """Return a lock whose release time has been extended.
+
+    The release instant can only be postponed: a candidate earlier than the
+    current release is rejected, so the release time can never be brought
+    forward.
+    """
 
     current = _release_epoch(lock)
     candidate = _epoch_value(new_time)
     _epoch_value(now)
+
+    if candidate < current:
+        raise ValueError("release time can only be extended, not shortened")
 
     updated = dict(lock)
     updated["release"] = candidate
@@ -221,11 +229,26 @@ def validate_lock(lock: Any) -> list[str]:
             _epoch_value(release)
         except (TypeError, ValueError, OverflowError):
             issues.append("bad_release_format")
+
+    digest = lock.get("digest")
+    if not digest:
+        issues.append("missing_digest")
+    else:
+        try:
+            _normalise_digest(digest)
+        except (TypeError, ValueError):
+            issues.append("bad_digest_format")
+
     return issues
 
 
 def lock_batch(locks: Any, now: Any) -> dict:
-    """Evaluate each lock independently and report the per-file outcome."""
+    """Evaluate each lock independently and report the per-file outcome.
+
+    A malformed entry only fails its own file; every other entry is still
+    judged against its own release instant.  A bad reference instant fails the
+    whole batch loudly instead of silently unlocking anything.
+    """
 
     if not isinstance(locks, (list, tuple)):
         raise TypeError("locks must be a sequence")
@@ -234,7 +257,6 @@ def lock_batch(locks: Any, now: Any) -> dict:
     results: list[dict] = []
     released_count = 0
     locked_count = 0
-    first_release: int | None = None
 
     for index, lock in enumerate(locks):
         if isinstance(lock, Mapping):
@@ -242,18 +264,12 @@ def lock_batch(locks: Any, now: Any) -> dict:
         else:
             identifier = f"file-{index}"
 
-        if first_release is None:
-            try:
-                first_release = _release_epoch(lock)
-            except (TypeError, ValueError, OverflowError):
-                first_release = None
-
-        if first_release is None:
-            released = False
-            error = "invalid lock"
-        else:
-            released = moment >= first_release
+        try:
+            released = moment >= _release_epoch(lock)
             error = None
+        except (TypeError, ValueError, OverflowError) as exc:
+            released = False
+            error = str(exc) or "invalid lock"
 
         results.append({"id": identifier, "released": released, "error": error})
         if released:
